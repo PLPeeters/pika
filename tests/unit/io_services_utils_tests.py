@@ -444,6 +444,106 @@ class TransportWriteBatchTests(unittest.TestCase):
                                  [b'firstsecond', b'firstsecond', b'newmore'])
                 self.assertEqual(transport.get_write_buffer_size(), 0)
 
+    def test_partly_sent_head_is_sliced_not_copied_or_rejoined(self):
+        cap = io_services_utils._AsyncTransportBase._MAX_COALESCED_WRITE_BYTES
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+        transport.write(b'a' * (cap - 5))
+        transport.write(b'bbb')
+        transport.write(b'ccc')
+        attempts = []
+
+        def send(data):
+            attempts.append(data)
+            if len(attempts) == 1:
+                return 10
+            raise BlockingIOError(errno.EWOULDBLOCK, 'would block')
+
+        self.sock.send.side_effect = send
+        transport._on_socket_writable()
+        transport._on_socket_writable()
+
+        # The retry sends what is left of the head, as a view of the same
+        # buffer, without the chunk queued behind it.
+        self.assertEqual(len(attempts[0]), cap - 2)
+        self.assertIsInstance(attempts[1], memoryview)
+        self.assertIs(attempts[1].obj, attempts[0])
+        self.assertEqual(len(attempts[1]), cap - 2 - 10)
+        self.assertEqual(transport.get_write_buffer_size(), cap + 1 - 10)
+
+    def test_batching_resumes_once_the_partly_sent_head_is_done(self):
+        cap = io_services_utils._AsyncTransportBase._MAX_COALESCED_WRITE_BYTES
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+        transport.write(b'a' * (cap - 1))
+        transport.write(b'bb')
+        transport.write(b'cc')
+        sent = []
+
+        def send(data):
+            sent.append(bytes(data))
+            return min(len(data), cap - 2) if len(sent) == 1 else len(data)
+
+        self.sock.send.side_effect = send
+        transport._on_socket_writable()
+
+        self.assertEqual([len(data) for data in sent], [cap - 1, 1, 4])
+        self.assertEqual(sent[2], b'bbcc')
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+
+    def test_repeated_partial_sends_deliver_every_byte_in_order(self):
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+        chunks = [bytes([65 + i]) * (1000 + 7 * i) for i in range(30)]
+        for chunk in chunks:
+            transport.write(chunk)
+        total = sum(len(chunk) for chunk in chunks)
+        sent = bytearray()
+        buffered_before_send = []
+        expected_buffered = []
+
+        def send(data):
+            accepted = min(len(data), 333)
+            buffered_before_send.append(transport.get_write_buffer_size())
+            expected_buffered.append(total - len(sent))
+            sent.extend(data[:accepted])
+            return accepted
+
+        self.sock.send.side_effect = send
+        transport._on_socket_writable()
+
+        self.assertEqual(bytes(sent), b''.join(chunks))
+        self.assertEqual(buffered_before_send, expected_buffered)
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+
+    def test_tls_retry_after_a_partial_send_repeats_the_remainder(self):
+        transport = self.make_transport(io_services_utils._AsyncSSLTransport,
+                                        ssl.SSLSocket)
+        transport.write(b'first')
+        transport.write(b'second')
+        attempts = []
+
+        def send(data):
+            attempts.append(bytes(data))
+            if len(attempts) == 1:
+                return 4
+            if len(attempts) == 2:
+                raise ssl.SSLError(ssl.SSL_ERROR_WANT_WRITE, 'retry')
+            return len(data)
+
+        self.sock.send.side_effect = send
+        transport._on_socket_writable()
+        transport.write(b'new')
+        transport._on_socket_writable()
+
+        self.assertEqual(attempts, [
+            b'firstsecond',
+            b'tsecond',
+            b'tsecond',
+            b'new',
+        ])
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+
 
 class WriteFlowControlTests(unittest.TestCase):
     """The transport pauses and resumes writing at its watermarks (#1859)."""

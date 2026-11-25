@@ -728,6 +728,9 @@ class _AsyncTransportBase(AbstractStreamTransport):
         self._tx_buffered_byte_count = 0
         self._tx_buffer_pinned = False
         self._writing_paused = False
+        # Bytes of `_tx_buffers[0]` already sent; a partial send advances this
+        # instead of copying the remainder.
+        self._tx_head_sent = 0
 
     @override
     def abort(self) -> None:
@@ -840,15 +843,20 @@ class _AsyncTransportBase(AbstractStreamTransport):
 
         limit = self._coalesce_limit()
         while self._tx_buffers:
-            if not self._tx_buffer_pinned:
+            if not self._tx_buffer_pinned and not self._tx_head_sent:
                 self._coalesce_tx_buffers(limit)
-            num_bytes_sent = self._sock.send(self._tx_buffers[0])
+            head: bytes | memoryview = self._tx_buffers[0]
+            if self._tx_head_sent:
+                head = memoryview(head)[self._tx_head_sent:]
+            num_bytes_sent = self._sock.send(head)
             self._tx_buffer_pinned = False
-            chunk = self._tx_buffers.popleft()
-            if num_bytes_sent < len(chunk):
-                _LOGGER.debug('Partial send, requeing remaining data; %s of %s',
-                              num_bytes_sent, len(chunk))
-                self._tx_buffers.appendleft(chunk[num_bytes_sent:])
+            self._tx_head_sent += num_bytes_sent
+            if self._tx_head_sent < len(self._tx_buffers[0]):
+                _LOGGER.debug('Partial send, resuming at offset; %s of %s',
+                              self._tx_head_sent, len(self._tx_buffers[0]))
+            else:
+                self._tx_buffers.popleft()
+                self._tx_head_sent = 0
 
             self._tx_buffered_byte_count -= num_bytes_sent
             assert self._tx_buffered_byte_count >= 0, (
