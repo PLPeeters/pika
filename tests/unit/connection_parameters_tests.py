@@ -45,6 +45,24 @@ class _NonFloatNaN:
 numbers.Real.register(_NonFloatNaN)
 
 
+class _NonIntIntegral:
+    """An integer that is a `numbers.Integral` but not an `int`, as numpy's `int64` is."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __int__(self):
+        return self._value
+
+    __index__ = __int__
+
+    def __lt__(self, other):
+        return self._value < other
+
+
+numbers.Integral.register(_NonIntIntegral)
+
+
 class ChildParameters(connection.Parameters):
 
     def __init__(self, *args, **kwargs):
@@ -239,6 +257,15 @@ class ParametersTests(ParametersTestsBase):
         with self.assertRaises(ValueError):
             params.blocked_connection_timeout = _NonFloatNaN()
 
+        params.blocked_connection_timeout = fractions.Fraction(1, 4)
+        self.assertIs(type(params.blocked_connection_timeout), float)
+
+        for value in (True, False):
+            with self.assertRaises(TypeError):
+                params.blocked_connection_timeout = value
+        with self.assertRaises(ValueError):
+            params.blocked_connection_timeout = 10**400
+
     def test_client_properties_rejects_a_table_it_cannot_encode(self):
         params = connection.Parameters()
         nested = 1
@@ -250,6 +277,8 @@ class ParametersTests(ParametersTestsBase):
             params.client_properties = {'k': {'k': nested}}
         with self.assertRaises(pika.exceptions.UnsupportedAMQPFieldException):
             params.client_properties = {'k': {1, 2}}
+        with self.assertRaises(pika.exceptions.UnencodableStringError):
+            params.client_properties = {'k': '\ud800'}
         self.assertEqual(params.client_properties, {'k': nested})
 
     def test_channel_max(self):
@@ -372,6 +401,10 @@ class ParametersTests(ParametersTestsBase):
         params.heartbeat = 600
         self.assertEqual(params.heartbeat, 600)
 
+        params.heartbeat = _NonIntIntegral(60)
+        self.assertIs(type(params.heartbeat), int)
+        self.assertEqual(params.heartbeat, 60)
+
         with self.assertRaises(TypeError):
             params.heartbeat = 1.5
 
@@ -439,10 +472,25 @@ class ParametersTests(ParametersTestsBase):
         with self.assertRaises(TypeError):
             params.port = []
 
+        for value in (float('nan'), float('inf')):
+            with self.assertRaises(TypeError):
+                params.port = value
+
         # bool subclasses int; port=True must not silently become 1
         for value in (True, False):
             with self.assertRaises(TypeError):
                 params.port = value
+
+        # Out-of-range ports are rejected, as URLParameters already does,
+        # and the previous value is kept.
+        params.port = 5672
+        for value in (-1, 65536, 99999):
+            with self.assertRaises(ValueError):
+                params.port = value
+            self.assertEqual(params.port, 5672)
+
+        params.port = 65535
+        self.assertEqual(params.port, 65535)
 
     def test_retry_delay(self):
         params = connection.Parameters()
@@ -461,10 +509,16 @@ class ParametersTests(ParametersTestsBase):
         with self.assertRaises(ValueError):
             params.retry_delay = _NonFloatNaN()
 
-        # Large rationals are not NaN; converting one to float would overflow.
-        for value in (10**400, fractions.Fraction(10**400, 3)):
-            params.retry_delay = value
-            self.assertEqual(params.retry_delay, value)
+        params.retry_delay = fractions.Fraction(1, 4)
+        self.assertIs(type(params.retry_delay), float)
+
+        for value in (True, False):
+            with self.assertRaises(TypeError):
+                params.retry_delay = value
+
+        for value in (-1, 10**400, fractions.Fraction(10**400, 3)):
+            with self.assertRaises(ValueError):
+                params.retry_delay = value
 
     def test_socket_timeout(self):
         params = connection.Parameters()
@@ -499,6 +553,13 @@ class ParametersTests(ParametersTestsBase):
         for value in (True, False):
             with self.assertRaises(TypeError):
                 params.socket_timeout = value
+
+    def test_socket_and_stack_timeout_reject_a_value_too_large_for_a_float(
+            self):
+        params = connection.Parameters()
+        for name in ('socket_timeout', 'stack_timeout'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                setattr(params, name, 10**400)
 
     def test_stack_timeout_rejects_nan(self):
         params = connection.Parameters()
@@ -945,6 +1006,16 @@ class URLParametersTests(ParametersTestsBase):
         parameters = pika.URLParameters('amqp://myserver.mycompany.com/%2f/')
         self.assertEqual(parameters.virtual_host,
                          pika.URLParameters.DEFAULT_VIRTUAL_HOST)
+
+    def test_rejects_multi_segment_virtual_host(self):
+        for url in ('amqp://myserver.mycompany.com/a/b',
+                    'amqp://myserver.mycompany.com//b'):
+            with self.assertRaisesRegex(ValueError, 'single path segment'):
+                pika.URLParameters(url)
+
+    def test_encoded_slash_virtual_host(self):
+        parameters = pika.URLParameters('amqp://myserver.mycompany.com/a%2Fb')
+        self.assertEqual(parameters.virtual_host, 'a/b')
 
     def test_uses_default_virtual_host_if_only_parameters_provided(self):
         parameters = pika.URLParameters(
